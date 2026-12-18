@@ -12,7 +12,8 @@ package gateway
 // It decides only what it reads exactly (cmdwords.go). A word known only at
 // run time, a wrapper's option it does not know, a script built at run time
 // or a line it cannot parse is never allowed: it is held, or refused when a
-// forbid entry could be it. A command run from a script written earlier is
+// forbid entry could be it. A substitution in quoted text that bash may expand
+// later is a probe (readAgain). A command run from a script written earlier is
 // not seen.
 
 import (
@@ -261,9 +262,17 @@ func (w *walker) line(line string, depth int, probe bool) bool {
 	return w.file(f, depth, probe)
 }
 
-func (w *walker) file(f *syntax.File, depth int, probe bool) bool {
+// file walks the commands of a parsed line, or of text that bash expands again.
+func (w *walker) file(f syntax.Node, depth int, probe bool) bool {
+	var body *syntax.Word // the last here-document's: data, not a word of a command
 	syntax.Walk(f, func(n syntax.Node) bool {
 		if w.stopped {
+			return false
+		}
+		if rd, ok := n.(*syntax.Redirect); ok {
+			body = rd.Hdoc
+		}
+		if n != syntax.Node(body) && !w.readAgain(n, depth) {
 			return false
 		}
 		st, ok := n.(*syntax.Stmt)
@@ -278,6 +287,91 @@ func (w *walker) file(f *syntax.File, depth int, probe bool) bool {
 		return !w.stopped
 	})
 	return !w.stopped
+}
+
+// assigning is a word that is a NAME=value, as env and export take one.
+var assigning = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*\+?=`)
+
+// readAgain probes the substitutions in quoted text that bash may expand
+// later: they do not run where the text is written. Such text is the value or
+// the subscript of an assignment (PS4 under set -x, BASH_ENV, ${x@P}, a name
+// in (( ))), and an array subscript in any word (read, declare, printf -v,
+// test -v, [[ ]]). What becomes of the text is not followed, so a value that is
+// only printed is probed too. Returns false once the walk has stopped.
+func (w *walker) readAgain(n syntax.Node, depth int) bool {
+	var index syntax.ArithmExpr
+	switch n := n.(type) {
+	case *syntax.Assign:
+		index = n.Index
+		if !w.probeQuoted(n.Value, depth) {
+			return false
+		}
+	case *syntax.ArrayElem:
+		index = n.Index
+		if !w.probeQuoted(n.Value, depth) {
+			return false
+		}
+	case *syntax.ParamExp:
+		index = n.Index
+	case *syntax.Word:
+		if s, _ := literalText(n); assigning.MatchString(s) || subscripted(s) {
+			return w.probeQuoted(n, depth)
+		}
+	}
+	if index == nil {
+		return true
+	}
+	syntax.Walk(index, func(n syntax.Node) bool {
+		x, ok := n.(*syntax.Word)
+		return !w.stopped && (!ok || w.probeQuoted(x, depth))
+	})
+	return !w.stopped
+}
+
+// probeQuoted probes the commands bash runs when it expands the text of x, if
+// any, as it does text in double quotes. It runs those before a part it cannot
+// read, so text that does not parse could be any command.
+func (w *walker) probeQuoted(x *syntax.Word, depth int) bool {
+	if x == nil {
+		return true
+	}
+	s, _ := literalText(x)
+	if !strings.Contains(s, "$(") && !strings.Contains(s, "`") {
+		return true
+	}
+	if !w.spend(parseWork + len(s)) {
+		return false
+	}
+	text, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Document(strings.NewReader(s))
+	if err != nil || depth >= maxNesting {
+		return w.emit(unknownCommand, false, true)
+	}
+	return w.file(text, depth+1, true)
+}
+
+// subscripted says whether s holds a substitution in an array subscript: after
+// a name and its [, before the ] that closes it. A quote or a backslash may
+// hide a ], so after one the subscript is read as open to the end of s.
+func subscripted(s string) bool {
+	open, quoted := 0, false
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case c == '[' && (open > 0 || i > 0 && isNameByte(s[i-1])):
+			open++
+		case open == 0:
+		case c == ']' && !quoted:
+			open--
+		case c == '\'' || c == '"' || c == '\\':
+			quoted = true
+		case c == '`' || c == '$' && strings.HasPrefix(s[i+1:], "("):
+			return true
+		}
+	}
+	return false
+}
+
+func isNameByte(c byte) bool {
+	return c == '_' || '0' <= c && c <= '9' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z'
 }
 
 // readAssigns reads the VAR=value words before a command, as NAME=value.

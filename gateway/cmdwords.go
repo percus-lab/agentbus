@@ -418,10 +418,11 @@ func digitValue(c byte) int {
 	return -1
 }
 
-// literalText is a word's text when every part of it is literal (a quoted
-// here-document's body), and false when a part is known only at run time.
+// literalText is a word's text, and whether every part of it is literal (a
+// quoted here-document's body). A part known only at run time reads as _.
 func literalText(w *syntax.Word) (string, bool) {
 	var b strings.Builder
+	literal := true
 	for _, p := range w.Parts {
 		switch x := p.(type) {
 		case *syntax.Lit:
@@ -436,15 +437,18 @@ func literalText(w *syntax.Word) (string, bool) {
 			for _, q := range x.Parts {
 				l, ok := q.(*syntax.Lit)
 				if !ok {
-					return "", false
+					b.WriteByte('_')
+					literal = false
+					continue
 				}
 				b.WriteString(unescape(l.Value, "$`\"\\\n"))
 			}
 		default:
-			return "", false
+			b.WriteByte('_')
+			literal = false
 		}
 	}
-	return b.String(), true
+	return b.String(), literal
 }
 
 // wildMatch says whether s could be the text of pattern, whose nonLiteral
