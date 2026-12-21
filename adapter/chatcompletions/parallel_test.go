@@ -53,6 +53,13 @@ func TestStreamedCallsStayApart(t *testing.T) {
 		{"the same function twice, no index and no id", []string{noID(ls), noID(ls)}, []string{noID(ls), noID(ls)}},
 		{"the same function twice at index 0", []string{at(0, ls), at(0, `{"id":"call_2",`+ls[len(`{"id":"call_1",`):])},
 			[]string{ls, `{"id":"call_2",` + ls[len(`{"id":"call_1",`):]}},
+		{"the same function twice, no arguments yet", []string{
+			`{"id":"call_1","type":"function","function":{"name":"bash","arguments":""}}`,
+			`{"id":"call_2","type":"function","function":{"name":"bash","arguments":""}}`,
+		}, []string{
+			`{"id":"call_1","type":"function","function":{"name":"bash","arguments":""}}`,
+			`{"id":"call_2","type":"function","function":{"name":"bash","arguments":""}}`,
+		}},
 		// One call, though its id changes: only a delta that names a function
 		// starts a call.
 		{"a new id on each piece", []string{
@@ -87,7 +94,11 @@ func TestStreamedCallsStayApart(t *testing.T) {
 				if err := json.Unmarshal([]byte(w), &c); err != nil {
 					t.Fatal(err)
 				}
-				want = append(want, strings.TrimSpace(fmt.Sprintf("%s %s %s", c.ID, c.Function.Name, c.Function.Arguments)))
+				input := c.Function.Arguments
+				if input == "" {
+					input = "null" // a call with no arguments is recorded with none
+				}
+				want = append(want, strings.TrimSpace(fmt.Sprintf("%s %s %s", c.ID, c.Function.Name, input)))
 			}
 			if g, w := strings.Join(got, "\n"), strings.Join(want, "\n"); g != w {
 				t.Errorf("recorded calls:\n%s\nwant:\n%s", g, w)
