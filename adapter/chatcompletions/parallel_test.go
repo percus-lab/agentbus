@@ -50,11 +50,18 @@ func TestStreamedCallsStayApart(t *testing.T) {
 			`{"index":0,"function":{"arguments":"\"ls\"}"}}`,
 			`{"index":1,"function":{"arguments":"\"a.txt\"}"}}`,
 		}, two},
+		{"the same function twice, no index and no id", []string{noID(ls), noID(ls)}, []string{noID(ls), noID(ls)}},
+		{"the same function twice at index 0", []string{at(0, ls), at(0, `{"id":"call_2",`+ls[len(`{"id":"call_1",`):])},
+			[]string{ls, `{"id":"call_2",` + ls[len(`{"id":"call_1",`):]}},
 		// One call, though its id changes: only a delta that names a function
 		// starts a call.
 		{"a new id on each piece", []string{
 			`{"index":0,"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"command\":"}}`,
 			`{"index":0,"id":"call_9","function":{"arguments":"\"ls\"}"}}`,
+		}, []string{ls}},
+		{"a new id and the name again before the call is whole", []string{
+			`{"index":0,"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"command\":"}}`,
+			`{"index":0,"id":"call_9","type":"function","function":{"name":"bash","arguments":"\"ls\"}"}}`,
 		}, []string{ls}},
 		{"the id and the name on each piece", []string{
 			`{"index":0,"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"command\":"}}`,

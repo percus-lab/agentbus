@@ -584,11 +584,11 @@ type callDelta struct {
 
 // streamedCalls joins the pieces of a streamed reply's tool calls. Not every
 // vendor numbers them: Google's OpenAI-compatible endpoint sends no index, says
-// a comment in @ai-sdk/openai-compatible, OpenCode's client, and some send 0
-// for every call, say its tests (read 2026-12-21, no such vendor seen live
-// here). Given two calls with no index, the client gives out both (2.0.41, with
-// OpenCode 1.19.6's provider-utils 4.0.23, and 3.0.105); given two at index 0,
-// 3.0.105 gives out both and 2.0.41 the first.
+// a comment in @ai-sdk/openai-compatible, OpenCode's client (read 2026-12-21;
+// no such vendor seen live here). Given two calls with no index, that client
+// gives out both: 2.0.41, the one OpenCode 1.19.6 bundles, and 3.0.105. Given
+// two at index 0, 3.0.105 gives out both and 2.0.41 the first. The rule below
+// is the one of 3.0.105's StreamingToolCallTracker.
 type streamedCalls []streamedCall
 
 type streamedCall struct {
@@ -598,8 +598,8 @@ type streamedCall struct {
 
 // find is the call a delta belongs to, or -1 when it starts one: of the calls
 // with its index, or of them all when it has none, the one with its id, else
-// the latest. A delta that names a function starts a call when its id is new or
-// the latest call has another name.
+// the latest. A delta that names a function starts a call when the latest has
+// another name or its arguments are already whole JSON.
 func (cs streamedCalls) find(d callDelta) int {
 	latest := -1
 	for i := len(cs) - 1; i >= 0; i-- {
@@ -616,8 +616,8 @@ func (cs streamedCalls) find(d callDelta) int {
 	if latest < 0 || d.Function.Name == "" {
 		return latest
 	}
-	c := cs[latest]
-	if d.ID != "" && c.ID != "" || c.Function.Name != "" && c.Function.Name != d.Function.Name {
+	c := cs[latest].Function
+	if c.Name != "" && c.Name != d.Function.Name || c.Arguments != "" && json.Valid([]byte(c.Arguments)) {
 		return -1
 	}
 	return latest
