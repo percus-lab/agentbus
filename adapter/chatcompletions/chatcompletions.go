@@ -570,6 +570,95 @@ func turnEnd(r parsed) (event.Outcome, bool) {
 	return event.Unknown, true
 }
 
+// callDelta is one entry of a stream's delta.tool_calls: a call, or a piece of
+// one.
+type callDelta struct {
+	Index    *int   `json:"index"`
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+
+// streamedCalls joins the pieces of a streamed reply's tool calls. Not every
+// vendor numbers them: Google's OpenAI-compatible endpoint sends no index, says
+// a comment in @ai-sdk/openai-compatible, OpenCode's client, and some send 0
+// for every call, say its tests (read 2026-12-21, no such vendor seen live
+// here). Given two calls with no index, the client gives out both (2.0.41, with
+// OpenCode 1.19.6's provider-utils 4.0.23, and 3.0.105); given two at index 0,
+// 3.0.105 gives out both and 2.0.41 the first.
+type streamedCalls []streamedCall
+
+type streamedCall struct {
+	index int
+	toolCall
+}
+
+// find is the call a delta belongs to, or -1 when it starts one: of the calls
+// with its index, or of them all when it has none, the one with its id, else
+// the latest. A delta that names a function starts a call when its id is new or
+// the latest call has another name.
+func (cs streamedCalls) find(d callDelta) int {
+	latest := -1
+	for i := len(cs) - 1; i >= 0; i-- {
+		if d.Index != nil && cs[i].index != *d.Index {
+			continue
+		}
+		if d.ID != "" && cs[i].ID == d.ID {
+			return i
+		}
+		if latest < 0 {
+			latest = i
+		}
+	}
+	if latest < 0 || d.Function.Name == "" {
+		return latest
+	}
+	c := cs[latest]
+	if d.ID != "" && c.ID != "" || c.Function.Name != "" && c.Function.Name != d.Function.Name {
+		return -1
+	}
+	return latest
+}
+
+// add joins a delta to its call. A call keeps its first id, the one the client
+// answers with.
+func (cs *streamedCalls) add(d callDelta) {
+	at := cs.find(d)
+	if at < 0 {
+		at = len(*cs)
+		index := at
+		if d.Index != nil {
+			index = *d.Index
+		}
+		*cs = append(*cs, streamedCall{index: index})
+	}
+	c := &(*cs)[at]
+	if c.ID == "" {
+		c.ID = d.ID
+	}
+	if d.Type != "" {
+		c.Type = d.Type
+	}
+	if d.Function.Name != "" {
+		c.Function.Name = d.Function.Name
+	}
+	c.Function.Arguments += d.Function.Arguments
+}
+
+// list is the calls by index, those with the same one as they started. It is
+// for the end of the stream: it sorts cs.
+func (cs streamedCalls) list() []toolCall {
+	sort.SliceStable(cs, func(i, j int) bool { return cs[i].index < cs[j].index })
+	var out []toolCall
+	for _, c := range cs {
+		out = append(out, c.toolCall)
+	}
+	return out
+}
+
 // readStream rebuilds a reply from server-sent events. A stream that ends
 // before a finish_reason arrived is reported as a problem, with the text it
 // had; its usage stays nil unless a usage chunk came.
@@ -577,7 +666,7 @@ func readStream(body []byte) ([]event.Event, error) {
 	var r parsed
 	var u adapter.Unknowns
 	var b, refusal strings.Builder
-	calls := map[int]*toolCall{}
+	var calls streamedCalls
 	streamErr := ""
 
 	sc := bufio.NewScanner(bytes.NewReader(body))
@@ -599,17 +688,9 @@ func readStream(body []byte) ([]event.Event, error) {
 			Choices []struct {
 				Index int `json:"index"`
 				Delta struct {
-					Content   *string `json:"content"`
-					Refusal   *string `json:"refusal"`
-					ToolCalls []struct {
-						Index    int    `json:"index"`
-						ID       string `json:"id"`
-						Type     string `json:"type"`
-						Function struct {
-							Name      string `json:"name"`
-							Arguments string `json:"arguments"`
-						} `json:"function"`
-					} `json:"tool_calls"`
+					Content   *string     `json:"content"`
+					Refusal   *string     `json:"refusal"`
+					ToolCalls []callDelta `json:"tool_calls"`
 				} `json:"delta"`
 				FinishReason *string `json:"finish_reason"`
 			} `json:"choices"`
@@ -647,21 +728,7 @@ func readStream(body []byte) ([]event.Event, error) {
 				refusal.WriteString(*c.Delta.Refusal)
 			}
 			for _, d := range c.Delta.ToolCalls {
-				tc, ok := calls[d.Index]
-				if !ok {
-					tc = &toolCall{}
-					calls[d.Index] = tc
-				}
-				if d.ID != "" {
-					tc.ID = d.ID
-				}
-				if d.Type != "" {
-					tc.Type = d.Type
-				}
-				if d.Function.Name != "" {
-					tc.Function.Name = d.Function.Name
-				}
-				tc.Function.Arguments += d.Function.Arguments
+				calls.add(d)
 			}
 			if c.FinishReason != nil && *c.FinishReason != "" {
 				r.finish = *c.FinishReason
@@ -672,14 +739,7 @@ func readStream(body []byte) ([]event.Event, error) {
 		return u.Events(), fmt.Errorf("chat completions stream: %w", err)
 	}
 	r.text, r.refusal = b.String(), refusal.String()
-	idx := make([]int, 0, len(calls))
-	for i := range calls {
-		idx = append(idx, i)
-	}
-	sort.Ints(idx)
-	for _, i := range idx {
-		r.calls = append(r.calls, *calls[i])
-	}
+	r.calls = calls.list()
 	problem := streamErr
 	if problem == "" && r.finish == "" {
 		problem = "the stream ended before the reply finished"
