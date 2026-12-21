@@ -13,12 +13,14 @@ package gateway
 // run time, a wrapper's option it does not know, a script built at run time
 // or a line it cannot parse is never allowed: it is held, or refused when a
 // forbid entry could be it. A substitution in quoted text that bash may expand
-// later is a probe (readAgain). A command run from a script written earlier is
-// not seen.
+// later (an assigned value, a subscript) is a probe (readAgain). A command run
+// from a script written earlier, or from text that reaches a variable by read
+// or printf -v or is built at run time, is not seen.
 
 import (
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
@@ -199,6 +201,8 @@ type walker struct {
 	count     int // commands emitted so far
 	work      int // left of the walk's work (maxWork)
 	braceWork int // left of the walk's brace expansion (maxBraceWork)
+	// reread holds the words bash reads again as a name or as arithmetic (mark).
+	reread map[*syntax.Word]rereadKind
 }
 
 func newWalker(line string, fn func(c command, soft bool) bool) *walker {
@@ -272,6 +276,7 @@ func (w *walker) file(f syntax.Node, depth int, probe bool) bool {
 		if rd, ok := n.(*syntax.Redirect); ok {
 			body = rd.Hdoc
 		}
+		w.mark(n)
 		if n != syntax.Node(body) && !w.readAgain(n, depth) {
 			return false
 		}
@@ -289,15 +294,138 @@ func (w *walker) file(f syntax.Node, depth int, probe bool) bool {
 	return !w.stopped
 }
 
-// assigning is a word that is a NAME=value, as env and export take one.
+// assigning is a word that is a NAME=value, as env takes one.
 var assigning = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*\+?=`)
+
+// rereadKind says how a word is read where it stands: as a name or an
+// arithmetic expression, in which a subscript is evaluated, or also as a
+// NAME=value that env sets.
+type rereadKind uint8
+
+const (
+	rereadSubscript rereadKind = iota + 1
+	rereadAssign
+)
+
+// mark notes the words of n that bash reads again as a name or as arithmetic:
+// the words of read, unset, let, test, [, mapfile, readarray and wait (-p), the
+// target of printf -v, the NAME=value words of env and sudo, the words of
+// [[ ]], (( )), $(( )), a C-style for, the items of for and select, and a
+// ${x:offset:length}. Other words are data: a commit message or a regular
+// expression is not read again, whatever it looks like. export, declare,
+// typeset, local and readonly are Assign nodes, and the word of ${x:=word} is a
+// value; readAgain reads those.
+func (w *walker) mark(n syntax.Node) {
+	switch n := n.(type) {
+	case *syntax.CallExpr:
+		w.markCall(n.Args)
+	case *syntax.TestClause, *syntax.ArithmCmd, *syntax.ArithmExp, *syntax.CStyleLoop, *syntax.LetClause:
+		w.markWords(n)
+	case *syntax.ForClause:
+		// for and select give each item to a variable, which (( )) may read.
+		if it, ok := n.Loop.(*syntax.WordIter); ok {
+			for _, x := range it.Items {
+				w.setReread(x, rereadSubscript)
+			}
+		}
+	case *syntax.ParamExp:
+		if n.Slice != nil {
+			w.markWords(n.Slice.Offset)
+			w.markWords(n.Slice.Length)
+		}
+	}
+}
+
+// markWords marks the words under n. It stops at a nested node that mark
+// handles itself, which the walk reaches on its own, so that nested arithmetic
+// is not walked once per level.
+func (w *walker) markWords(n syntax.Node) {
+	if n == nil {
+		return
+	}
+	root := n
+	syntax.Walk(n, func(n syntax.Node) bool {
+		switch x := n.(type) {
+		case *syntax.Word:
+			w.setReread(x, rereadSubscript)
+		case *syntax.TestClause, *syntax.ArithmCmd, *syntax.ArithmExp, *syntax.CStyleLoop, *syntax.LetClause:
+			return n == root
+		}
+		return true
+	})
+}
+
+func (w *walker) setReread(x *syntax.Word, k rereadKind) {
+	if w.reread == nil {
+		w.reread = map[*syntax.Word]rereadKind{}
+	}
+	w.reread[x] = max(k, w.reread[x])
+}
+
+// markCall marks the words of a simple command. Wrappers are read as the walk
+// reads them, so "builtin read" and "sudo env X=…" count. A command name not
+// known exactly marks nothing.
+func (w *walker) markCall(args []*syntax.Word) {
+	i, sets := 0, false
+	for i < len(args) {
+		s, ok := literalText(args[i])
+		if !ok {
+			return
+		}
+		if sp, isWrapper := wrappers[s]; isWrapper {
+			sets = sets || sp.assigns
+			for i++; i < len(args); i++ {
+				o, ok := literalText(args[i])
+				if !ok || !strings.HasPrefix(o, "-") {
+					break
+				}
+				if sp.opts[o] == needsArg {
+					i++
+				}
+			}
+			continue
+		}
+		if !sets || !assigning.MatchString(s) {
+			break
+		}
+		w.setReread(args[i], rereadAssign)
+		i++
+	}
+	if i >= len(args) {
+		return
+	}
+	name, _ := literalText(args[i])
+	rest := args[i+1:]
+	switch name {
+	case "read", "unset", "let", "test", "[", "mapfile", "readarray", "wait":
+		for _, a := range rest {
+			w.setReread(a, rereadSubscript)
+		}
+	case "printf":
+		for j := 0; j < len(rest); j++ {
+			o, ok := literalText(rest[j])
+			if !ok || !strings.HasPrefix(o, "-") {
+				return // the format: the options are over
+			}
+			if o == "-v" && j+1 < len(rest) {
+				w.setReread(rest[j+1], rereadSubscript)
+				j++
+			} else if strings.HasPrefix(o, "-v") {
+				w.setReread(rest[j], rereadSubscript)
+			}
+		}
+	}
+}
 
 // readAgain probes the substitutions in quoted text that bash may expand
 // later: they do not run where the text is written. Such text is the value or
 // the subscript of an assignment (PS4 under set -x, BASH_ENV, ${x@P}, a name
-// in (( ))), and an array subscript in any word (read, declare, printf -v,
-// test -v, [[ ]]). What becomes of the text is not followed, so a value that is
-// only printed is probed too. Returns false once the walk has stopped.
+// in (( ))), and an array subscript in a word that takes a name or is read as
+// arithmetic (read, unset, let, test -v, printf -v, [[ ]]; see mark). What
+// becomes of the text is not followed, so a value that is only printed is
+// probed too. Text that reaches a variable by read or printf -v, or that is
+// built at run time or in pieces, is not seen. Returns false once the walk has
+// stopped.
 func (w *walker) readAgain(n syntax.Node, depth int) bool {
 	var index syntax.ArithmExpr
 	switch n := n.(type) {
@@ -313,9 +441,17 @@ func (w *walker) readAgain(n syntax.Node, depth int) bool {
 		}
 	case *syntax.ParamExp:
 		index = n.Index
+		// ${x:=word} and ${x=word} assign the word, as x=word does.
+		if e := n.Exp; e != nil && (e.Op == syntax.AssignUnset || e.Op == syntax.AssignUnsetOrNull) {
+			if !w.probeQuoted(e.Word, depth) {
+				return false
+			}
+		}
 	case *syntax.Word:
-		if s, _ := literalText(n); assigning.MatchString(s) || subscripted(s) {
-			return w.probeQuoted(n, depth)
+		if k := w.reread[n]; k != 0 {
+			if s, _ := literalText(n); k == rereadAssign && assigning.MatchString(s) || subscripted(s) {
+				return w.probeQuoted(n, depth)
+			}
 		}
 	}
 	if index == nil {
@@ -328,22 +464,58 @@ func (w *walker) readAgain(n syntax.Node, depth int) bool {
 	return !w.stopped
 }
 
+// promptEscape is an octal escape (\nnn, three digits) that bash's prompt
+// decoding (${x@P}, PS4) turns into a character before it expands the text.
+// escapedSubst is a run of two or more backslashes before $( or a backquote:
+// bash decodes the run in steps, so the parse of the text as written does not
+// see what bash does (checked in bash 5.2: five backslashes before $( run
+// nothing, three and four run it).
+var (
+	promptEscape = regexp.MustCompile(`\\[0-7]{3}`)
+	escapedSubst = regexp.MustCompile("\\\\{2,}(\\$\\(|`)")
+)
+
+// decodable says whether s may hold a substitution that appears only after
+// bash decodes it as a prompt, so that a parse of s as written cannot say what
+// runs. An escape that decodes to other text, such as a color, is not one.
+func decodable(s string) bool {
+	if escapedSubst.MatchString(s) {
+		return true
+	}
+	d := promptEscape.ReplaceAllStringFunc(s, func(e string) string {
+		n, _ := strconv.ParseUint(e[1:], 8, 16)
+		return string(rune(n & 0xff))
+	})
+	return substs(d) > substs(s)
+}
+
+// substs counts the places where a command substitution may start in s.
+func substs(s string) int {
+	return strings.Count(s, "$(") + strings.Count(s, "`")
+}
+
 // probeQuoted probes the commands bash runs when it expands the text of x, if
 // any, as it does text in double quotes. It runs those before a part it cannot
-// read, so text that does not parse could be any command.
+// read, so text that does not parse, or that bash may decode first (decodable),
+// could be any command. The probes are not counted as commands of a wrapper
+// (call): they only refuse or hold, and must not make a wrapper soft.
 func (w *walker) probeQuoted(x *syntax.Word, depth int) bool {
 	if x == nil {
 		return true
 	}
 	s, _ := literalText(x)
-	if !strings.Contains(s, "$(") && !strings.Contains(s, "`") {
+	if !decodable(s) && !strings.Contains(s, "$(") && !strings.Contains(s, "`") {
 		return true
 	}
 	if !w.spend(parseWork + len(s)) {
 		return false
 	}
+	defer func(n int) { w.count = n }(w.count)
+	if decodable(s) || depth >= maxNesting {
+		return w.emit(unknownCommand, false, true)
+	}
 	text, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Document(strings.NewReader(s))
-	if err != nil || depth >= maxNesting {
+	if err != nil {
 		return w.emit(unknownCommand, false, true)
 	}
 	return w.file(text, depth+1, true)
