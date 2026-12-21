@@ -60,6 +60,20 @@ func TestStreamedCallsStayApart(t *testing.T) {
 			`{"id":"call_1","type":"function","function":{"name":"bash","arguments":""}}`,
 			`{"id":"call_2","type":"function","function":{"name":"bash","arguments":""}}`,
 		}},
+		{"the same function twice at index 0, no arguments yet", []string{
+			`{"index":0,"id":"call_1","type":"function","function":{"name":"bash","arguments":""}}`,
+			`{"index":0,"id":"call_2","type":"function","function":{"name":"bash","arguments":""}}`,
+		}, []string{
+			`{"id":"call_1","type":"function","function":{"name":"bash","arguments":""}}`,
+			`{"id":"call_2","type":"function","function":{"name":"bash","arguments":""}}`,
+		}},
+		{"at index 0, a call with no arguments yet and one under another id", []string{
+			`{"index":0,"id":"call_1","type":"function","function":{"name":"bash","arguments":""}}`,
+			`{"index":0,"id":"call_2","type":"function","function":{"name":"bash","arguments":"{\"command\":\"ls\"}"}}`,
+		}, []string{
+			`{"id":"call_1","type":"function","function":{"name":"bash","arguments":""}}`,
+			`{"id":"call_2","type":"function","function":{"name":"bash","arguments":"{\"command\":\"ls\"}"}}`,
+		}},
 		// One call, though its id changes: only a delta that names a function
 		// starts a call.
 		{"a new id on each piece", []string{
